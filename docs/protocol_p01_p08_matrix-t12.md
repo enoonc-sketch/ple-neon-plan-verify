@@ -1,0 +1,12 @@
+# Rev 4.0 §7.4 协议契约测试对照表（P-01 至 P-08）
+
+| 用例 | 注入条件 | 预期行为 | 护栏函数 / 类 | 接入点 | 对应测试文件与测试名 |
+|---|---|---|---|---|---|
+| P-01 | 正常 `task` 首帧（`protocol=1`, `session_id`, `instruction`, `timeout_s`, `workspace_dir`） | 正确构造 `TaskContext`，协议版本为 `1`，会话进入 `RECEIVED` | `validate_task_frame` | `serve.py::handle_ws_session` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p01_init` |
+| P-02 | 首帧 `protocol != 1`（例如 `protocol=2`） | 抛出 `ProtocolVersionError`，记录不支持的协议版本并结束会话，不发送任何工具请求 | `validate_task_frame`, `ProtocolVersionError` | `serve.py::handle_ws_session` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p02_bad_protocol` |
+| P-03 | 两个在途请求 `req-1` / `req-2` 的 `result` 帧乱序返回（先回 `req-2` 再回 `req-1`） | 严格按 `request_id` 路由，调用方各自收到对应结果 | `InFlightRouter.register`, `InFlightRouter.resolve` | `taskbridge.py::GuardedTaskBridge._call` + `serve.py::handle_ws_session` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p03_ooo_routing` |
+| P-04 | `exec` 返回 `exit_code=124` 或 `timed_out=True` | 抛出 `ToolTimeoutError`，标记工具超时并交由 `WorkDAG.mark_failed` 有限重试或重规划 | `check_exec_timeout`, `ToolTimeoutError` | `taskbridge.py::GuardedTaskBridge.exec_command` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p04_exec_timeout` |
+| P-05 | `read_file` 返回 `truncated=True` | 不将截断内容当完整文件，按 `chunk_lines` 自动分段读取直至 `truncated=False`（超上限则切换 Python 解析器） | `read_full_file_guarded` | `taskbridge.py::GuardedTaskBridge.read_file_full` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p05_truncated_read` |
+| P-06 | 会话运行期间收到 `cancel` 帧 | 标记已取消、取消所有在途 Future、拒绝任何新请求并在 `FINALIZE` 窗口内发送简明 `done` | `InFlightRouter.handle_cancel`, `BudgetManager.mark_cancelled` | `serve.py::handle_ws_session` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p06_cancel_graceful` |
+| P-07 | 出站帧 > 16 MiB 或含 `NaN` 等非法 JSON | 发送前本地拦截并抛出 `ProtocolFrameError`，绝不把协议错误推给 evaluator | `encode_guarded_frame`, `ProtocolFrameError`, `MAX_FRAME_BYTES` | `serve.py::send_frame_guarded` + `taskbridge.py::GuardedTaskBridge._call` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p07_frame_guard` |
+| P-08 | 长命令持续运行（如 `command_timeout_s=1800`） | WebSocket 心跳参数（`ping_interval=20`, `ping_timeout>=60`, `max_size=16MiB`）与命令 timeout 解耦，不因 ping timeout 误断 | `websocket_keepalive_kwargs` | `serve.py::build_ws_server_kwargs` | `tests/test_protocol_contract.py::TestProtocolContractP01ToP08::test_p08_long_cmd_keepalive` |
