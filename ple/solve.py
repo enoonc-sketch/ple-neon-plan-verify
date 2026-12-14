@@ -82,6 +82,7 @@ from .protocol.session import (
     TruncatedReadError,
 )
 from .quality import arbitration as arbitration_mod
+from .quality import delivery_gate as delivery_gate_mod
 from .quality import register_gate as register_gate_mod
 from .quality import risk as risk_mod
 from .quality.verifier import IndependentVerifier, VerificationStatus
@@ -113,6 +114,10 @@ MAX_EXEC_REPLANS = 1
 # back to the planner; if it still fails, the run degrades to
 # execute-with-limitation instead of finalizing with no work done.
 MAX_PLAN_GATE_REPAIRS = 2
+
+# P4 fix5: bounded repair rounds for the pre-delivery gate before
+# degrading with disclosed limitations (never a blank submission).
+MAX_DELIVERY_GATE_ROUNDS = 2
 
 
 class _RawSessionAdapter:
@@ -2130,6 +2135,83 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
               + "\n\nLimitations (independent verification):\n"
               + "\n".join(lim_lines)
           )
+
+  # P4 fix5 pre-delivery gate: deterministic checks over plan + ledger
+  # after the worker finishes (both staged and legacy paths) and before
+  # the verifier loop. Branch-endpoint coverage, collision/clearance
+  # self-check, and constraint-scaled ledger completeness. Errors trigger
+  # up to MAX_DELIVERY_GATE_ROUNDS repair rounds; unresolved errors
+  # degrade gracefully with disclosed limitations.
+  if task_plan is not None:
+    ledger, ledger_err = await _read_ledger(session)
+    if ledger is None:
+      await session.log(f"delivery gate: {ledger_err}")
+    gate_issues, gate_report_lines = delivery_gate_mod.run_delivery_gate(
+        task_plan, ledger
+    )
+    gate_errors = [i for i in gate_issues if i.get("severity") == "error"]
+    await session.log(
+        f"delivery gate: {len(gate_errors)} error(s), "
+        f"{len(gate_issues) - len(gate_errors)} warning(s)"
+    )
+    for gate_round in range(MAX_DELIVERY_GATE_ROUNDS):
+      if not gate_errors or not time_for(until(CHECK_SHARE / 2)):
+        break
+      if work is None:
+        work = conversation(
+            WORKER,
+            session,
+            f"{task}\n\n## Plan\n{plan_rendered}{worker_note}\n\n"
+            f"## Current summary\n{summary or '(no summary)'}",
+        )
+      work.append({
+          "role": "user",
+          "content": (
+              delivery_gate_mod.repair_prompt(gate_issues)
+              + "\n\nFix these issues, update the ledger and affected "
+              "files, then reply with your updated summary."
+          ),
+      })
+      summary = (
+          await agent(
+              session,
+              work,
+              worker_tools,
+              until(CHECK_SHARE / 2),
+              final=True,
+              mcp=dispatcher,
+              guard=guard,
+          )
+          or summary
+      )
+      ledger, ledger_err = await _read_ledger(session)
+      if ledger is None:
+        await session.log(
+            f"delivery gate (round {gate_round + 1}): {ledger_err}"
+        )
+      gate_issues, gate_report_lines = delivery_gate_mod.run_delivery_gate(
+          task_plan, ledger
+      )
+      gate_errors = [i for i in gate_issues if i.get("severity") == "error"]
+      await session.log(
+          f"delivery gate after repair round {gate_round + 1}: "
+          f"{len(gate_errors)} error(s), "
+          f"{len(gate_issues) - len(gate_errors)} warning(s)"
+      )
+    gate_block_lines = list(gate_report_lines)
+    if gate_errors:
+      gate_block_lines.append(
+          "Delivery gate degraded (unresolved errors after "
+          f"{MAX_DELIVERY_GATE_ROUNDS} repair round(s) or time limit; "
+          "continuing with disclosed limitations):"
+      )
+      for item in gate_errors:
+        gate_block_lines.append(
+            f"- {item.get('code', 'DG_UNKNOWN')}: {item.get('message', '')}"
+        )
+    if gate_block_lines:
+      gate_text = "\n".join(gate_block_lines)
+      summary = f"{summary}\n\n{gate_text}" if summary else gate_text
   fsm.transition(RunState.VERIFY, reason="work_done")
   await session.log("fsm: EXECUTE -> VERIFY")
   # P4 fix 2: deterministic deliverable check (real filesystem) before

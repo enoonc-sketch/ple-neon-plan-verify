@@ -40,7 +40,10 @@ with no source and no evidence is a guess and must never enter a calculation or 
 unresolved_questions instead. Compute EVERY scenario separately; one constant pasted across scenarios is a failure. \
 Recompute every key number a second time by an independent method (a different physical route, a conservation \
 check, or a code assertion) and stop if the two answers disagree beyond the declared tolerance; running the same \
-code twice is not an independent check. Never stop early. Before you finish, list each required deliverable path \
+code twice is not an independent check. For routing work, connect every branch endpoint named in the plan (every row \
+header, every terminal unit) — drawing only the trunk is a failed delivery — and run a collision/clearance \
+self-check, recording the numeric evidence in the register (connected count as a/b per endpoint class, collision \
+count = 0, and minimum clearance). Never stop early. Before you finish, list each required deliverable path \
 and confirm it exists, is non-empty, and is in the format the task asks. Write each deliverable exactly where and \
 in the format the task asks, then open it again to check it. When you are done, reply without calling a tool: a \
 short summary of each deliverable, where it is, and the key results."""
