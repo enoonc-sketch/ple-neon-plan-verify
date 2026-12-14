@@ -14,7 +14,7 @@
 
 ## 改动文件
 
-代码由 NEON 写（T 定，续 D5 分工）：经 Gemini 网页版 enoonc Pro 账号选 4 Neon，规格 + 16 份源文件/摘录分两批附件喂入，NEON 逐批确认行数并提 3 处澄清（verify_anchor 与 `_on_execute` 交互、vision.make_overview 签名、list content 时间提示），Edison 答复后分两批逐文件输出，Edison 审查、落盘、全量核验。10 个交付物：
+代码由 NEON 写（T 定，续 D5 分工）：经 Gemini 网页版选 Neon，规格 + 16 份源文件/摘录分两批附件喂入，NEON 逐批确认行数并提 3 处澄清（verify_anchor 与 `_on_execute` 交互、vision.make_overview 签名、list content 时间提示），Edison 答复后分两批逐文件输出，Edison 审查、落盘、全量核验。10 个交付物：
 
 - `ple/quality/deliverable_check.py`：新建，落盘 935 行。
 - `ple/quality/run_manifest.py`：新建，落盘 424 行。

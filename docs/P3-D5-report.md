@@ -11,7 +11,7 @@
 
 ## 改动文件
 
-代码由 NEON 写（T 定）：经 Gemini 网页版 enoonc Pro 账号选 4 Neon，规格 + 源文件附件喂入，NEON 先确认 8 份材料行数/样本数并提 3 处澄清，Edison 答复后逐文件输出，Edison 审查、转录落盘、全量核验。critic.py 只转录 NEON 的追加段接在原文件末尾（原 292 行 md5 核对未动）。
+代码由 NEON 写（T 定）：经 Gemini 网页版选 Neon，规格 + 源文件附件喂入，NEON 先确认 8 份材料行数/样本数并提 3 处澄清，Edison 答复后逐文件输出，Edison 审查、转录落盘、全量核验。critic.py 只转录 NEON 的追加段接在原文件末尾（原 292 行 md5 核对未动）。
 
 - `ple/quality/multipath.py`：新建，落盘 250 行（NEON 自报 234 行，差异为空行计数口径，内容逐字转录）。
 - `ple/quality/critic.py`：原 292 行 + 追加段 235 行（NEON 自报 234 行）+ 2 空行 = 529 行。
