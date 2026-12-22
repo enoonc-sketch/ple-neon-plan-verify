@@ -818,6 +818,9 @@ class McpDispatcher:
         self.safety_executor = safety_executor
         self.tool_map: dict[str, tuple[McpClient, str, dict[str, Any]]] = {}
         self.call_history: list[dict[str, Any]] = []
+        # Fix6: mutating-call records {tool, target, ok} for the
+        # delivery gate's MCP landing check.
+        self.write_log: list[dict[str, Any]] = []
 
         if tool_maps is not None:
             self.tool_map.update(self._normalize_tool_maps(tool_maps))
@@ -858,6 +861,19 @@ class McpDispatcher:
             return err
 
         client, raw_name, tool_meta = self.tool_map[name]
+        mutating = is_mutating(raw_name)
+        write_target = (
+            " ".join(
+                v for v in call_args.values()
+                if isinstance(v, str) and v.strip()
+            )[:300]
+            if mutating else ""
+        )
+
+        def _record_write(ok: bool) -> None:
+            if mutating:
+                self.write_log.append(
+                    {"tool": raw_name, "target": write_target, "ok": ok})
         schema = tool_meta.get("inputSchema")
         if not isinstance(schema, dict):
             schema = {"type": "object", "properties": {}}
@@ -873,6 +889,7 @@ class McpDispatcher:
             )
             await self._log(f"[mcp:dispatch] BLOCKED {err}")
             self.call_history.append({"tool": name, "args": call_args, "ok": False, "error": err})
+            _record_write(False)
             return err
 
         if is_mutating(raw_name) and not _has_mutation_target(call_args):
@@ -882,6 +899,7 @@ class McpDispatcher:
             )
             await self._log(f"[mcp:dispatch] BLOCKED {err}")
             self.call_history.append({"tool": name, "args": call_args, "ok": False, "error": err})
+            _record_write(False)
             return err
 
         await self._log(f"[mcp:dispatch] call {name} -> {client.name}.{raw_name} args={list(call_args)}")
@@ -912,8 +930,12 @@ class McpDispatcher:
                     "error": err,
                 }
             )
+            _record_write(False)
             return err
 
+        _record_write(
+            not output.startswith(("error:", "MCP error", "MCP validation",
+                                   "MCP safety")))
         self.call_history.append(
             {
                 "tool": name,

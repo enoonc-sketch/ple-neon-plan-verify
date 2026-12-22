@@ -172,7 +172,9 @@ async def run_tool(session, fn, mcp=None, guard=None) -> str | list[dict]:
     fn["arguments"] = "{}"
     return (
         f"error: the arguments are not a JSON object ({exc}); send the call"
-        " again"
+        " again. Do not resend the entire payload in one call; split large"
+        " writes into chunks of ~8000 characters or less, one chunk per tool"
+        " call."
     )
   try:
     if mcp is not None and mcp.handles(name):
@@ -263,6 +265,14 @@ async def run_tool(session, fn, mcp=None, guard=None) -> str | list[dict]:
           wrap_tool_output(f"exit code {result['exit_code']}\n{result['output']}")
       )
     return f"error: there is no tool named {name}"
-  # ValueError: content with an unpaired surrogate
-  except (taskbridge.TaskError, KeyError, ValueError) as exc:
-    return f"error: {type(exc).__name__}: {exc}"
+  except taskbridge.Cancelled:
+    raise
+  except Exception as exc:  # noqa: BLE001 - tool failure is model feedback,
+    # never fatal: read_file on a missing path (agent_view.json, T12
+    # 2026-12-17) raised FileNotFoundError past the old narrow except
+    # and FAILED the whole task. Missing file -> error string, the
+    # model lists the directory and recovers / rebuilds.
+    hint = ("; the file does not exist - list the directory (bash ls) "
+            "to find the real path, or rebuild it from its sources"
+            if isinstance(exc, FileNotFoundError) else "")
+    return f"error: {type(exc).__name__}: {exc}{hint}"

@@ -330,6 +330,8 @@ def replay_ledger(ledger, workdir, timeout_sec=120):
         "failed": n}`` where ``failed`` counts every replay whose
         status is not ``"reproduced"``.
     """
+    from .ledger import normalize_ledger_sections
+    normalize_ledger_sections(ledger)
     results = []
     if isinstance(ledger, dict):
         for calc in ledger.get("calculations") or []:

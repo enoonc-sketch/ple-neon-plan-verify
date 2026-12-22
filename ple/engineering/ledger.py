@@ -173,6 +173,24 @@ def _as_list(value: Any) -> list[Any]:
     return [value]
 
 
+def _scalar_id(value):
+    """Hashable scalar id or None.
+
+    Model-written ledgers sometimes put a dict/list where an id string
+    belongs; hashing it crashed validate/merge paths (T14 2026-12-16,
+    T28 2026-12-17: TypeError unhashable type 'dict'). Only scalar ids
+    may enter sets / dict lookups / frozenset membership tests.
+    """
+    return value if isinstance(value, (str, int, float)) and value != "" else None
+
+
+def _id_list(value):
+    """List of scalar ids from a model-written ref field (else [])."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [v for v in value if _scalar_id(v) is not None]
+
+
 def empty_ledger(task_id=None, unit_system=None, governing_standard=None):
     """Returns a fresh ledger skeleton for one task session.
 
@@ -415,6 +433,47 @@ def _register_rows_union(ledger: Mapping[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+_LIST_SECTIONS = {"evidence": "evidence_id", "calculations": "calc_id",
+                  "register": "id", "scenarios": "scenario_id"}
+
+def normalize_ledger_sections(ledger):
+    """Coerce model-written ledger sections to canonical types in place.
+
+    Models drift: list sections arrive as dicts keyed by id (T05
+    2026-12-17: calculations dict -> calcs[0] KeyError, whole task
+    FAILED) and dict sections as lists. Dict -> values list (key
+    injected as id when missing); list entries kept as-is; anything
+    else -> empty. parameters/deliverables: list of dicts -> dict
+    keyed by name/path. Idempotent; returns the ledger."""
+    if not isinstance(ledger, dict):
+        return ledger
+    for section, id_key in _LIST_SECTIONS.items():
+        value = ledger.get(section)
+        if isinstance(value, dict):
+            entries = []
+            for key, entry in value.items():
+                if isinstance(entry, dict):
+                    entry = dict(entry)
+                    entry.setdefault(id_key, key)
+                    entries.append(entry)
+            ledger[section] = entries
+        elif isinstance(value, list):
+            pass
+        elif value is not None:
+            ledger[section] = []
+    for section, key_field in (("parameters", "name"),
+                               ("deliverables", "path")):
+        value = ledger.get(section)
+        if isinstance(value, list):
+            ledger[section] = {
+                entry[key_field]: entry for entry in value
+                if isinstance(entry, dict)
+                and _scalar_id(entry.get(key_field)) is not None}
+        elif value is not None and not isinstance(value, dict):
+            ledger[section] = {}
+    return ledger
+
+
 def validate_ledger(ledger, units=None):
     """Validates a ledger dict and returns a list of issues.
 
@@ -441,6 +500,7 @@ def validate_ledger(ledger, units=None):
     absent from the ledger gets ``E_EVIDENCE_REF_MISSING`` or
     ``E_CALC_MISSING`` respectively.
     """
+    normalize_ledger_sections(ledger)
     issues = []
 
     def add(severity, code, message, location=""):
@@ -482,7 +542,12 @@ def validate_ledger(ledger, units=None):
     if isinstance(evidence, list):
         for idx, entry in enumerate(evidence):
             if isinstance(entry, dict) and entry.get("evidence_id"):
-                evidence_ids.add(entry["evidence_id"])
+                _eid = _scalar_id(entry["evidence_id"])
+                if _eid is None:
+                    add("error", "E_SCHEMA",
+                        "evidence_id must be a string id", f"evidence[{idx}]")
+                else:
+                    evidence_ids.add(_eid)
             if isinstance(entry, dict):
                 grade = entry.get("grade")
                 if grade is not None and str(grade).strip().upper() \
@@ -507,14 +572,18 @@ def validate_ledger(ledger, units=None):
     if isinstance(calcs, list):
         for calc in calcs:
             if isinstance(calc, dict) and calc.get("calc_id"):
-                calc_ids.add(calc["calc_id"])
+                _cid = _scalar_id(calc["calc_id"])
+                if _cid is not None:
+                    calc_ids.add(_cid)
 
     scenario_ids = []
     scenarios = ledger["scenarios"]
     if isinstance(scenarios, list):
         for entry in scenarios:
             if isinstance(entry, dict) and entry.get("scenario_id"):
-                scenario_ids.append(entry["scenario_id"])
+                _sid = _scalar_id(entry["scenario_id"])
+                if _sid is not None:
+                    scenario_ids.append(_sid)
 
     for name, param in params.items():
         where = f"parameters.{name}"
@@ -534,11 +603,11 @@ def validate_ledger(ledger, units=None):
             except ValueError as exc:
                 add("error", "E_UNIT_UNKNOWN",
                     f"unit {param['unit']!r} is not known: {exc}", where)
-        if provenance in SOURCED_PROVENANCES and not param.get("evidence_ids"):
+        if _scalar_id(provenance) is not None and provenance in SOURCED_PROVENANCES and not param.get("evidence_ids"):
             add("error", "E_SOURCE_NO_EVIDENCE",
                 "a source parameter needs at least one evidence id", where)
-        for eid in param.get("evidence_ids") or []:
-            if eid not in evidence_ids:
+        for eid in (param.get("evidence_ids") if isinstance(param.get("evidence_ids"), (list, tuple)) else []):
+            if _scalar_id(eid) is None or eid not in evidence_ids:
                 add("error", "E_EVIDENCE_MISSING",
                     f"evidence {eid!r} is not in the ledger evidence list",
                     where)
@@ -547,7 +616,8 @@ def validate_ledger(ledger, units=None):
                 "a computed parameter needs the calc_id that produced it",
                 where)
         if provenance in ("computed", "derived") and param.get("calc_id") \
-                and param["calc_id"] not in calc_ids:
+                and (_scalar_id(param["calc_id"]) is None
+                     or param["calc_id"] not in calc_ids):
             add("error", "E_CALC_MISSING",
                 f"calc {param['calc_id']!r} is not in the ledger", where)
         if provenance == "assumption" and not param.get("uncertainty")                 and not param.get("notes"):
@@ -585,8 +655,8 @@ def validate_ledger(ledger, units=None):
         if calc.get("status") not in CALC_STATUS:
             add("error", "E_SCHEMA",
                 f"status must be one of {CALC_STATUS}", where)
-        for name in calc.get("inputs") or []:
-            if name not in params:
+        for name in (calc.get("inputs") if isinstance(calc.get("inputs"), (list, tuple)) else []):
+            if _scalar_id(name) is None or name not in params:
                 add("error", "E_INPUT_MISSING",
                     f"input parameter {name!r} is not in the ledger", where)
                 continue
@@ -612,19 +682,19 @@ def validate_ledger(ledger, units=None):
                     "formal calculation without a valid confirmed_by record",
                     where)
             if (
-                (param_prov in SOURCED_PROVENANCES or norm_prov in SOURCED_PROVENANCES)
+                ((_scalar_id(param_prov) is not None and param_prov in SOURCED_PROVENANCES) or (_scalar_id(norm_prov) is not None and norm_prov in SOURCED_PROVENANCES))
                 and not has_valid_confirmation
                 and (
                     not param.get("evidence_ids")
-                    or any(eid not in evidence_ids
-                           for eid in param.get("evidence_ids") or [])
+                    or any(_scalar_id(eid) is None or eid not in evidence_ids
+                           for eid in (param.get("evidence_ids") if isinstance(param.get("evidence_ids"), (list, tuple)) else []))
                 )
             ):
                 add("error", "E_CALC_UNSUPPORTED_PARAM",
                     f"calculation uses {param_prov} "
                     f"parameter {name!r} without valid evidence backing",
                     where)
-        tolerances = calc.get("tolerances") or {}
+        tolerances = calc.get("tolerances") if isinstance(calc.get("tolerances"), dict) else {}
         if tolerances.get("abs_tol") is None                 and tolerances.get("rel_tol") is None:
             add("warning", "W_CALC_NO_TOLERANCE",
                 "a calculation needs declared abs_tol / rel_tol "
@@ -636,10 +706,18 @@ def validate_ledger(ledger, units=None):
         elif calc.get("unit_check") == "fail":
             add("error", "E_CALC_UNIT_FAIL",
                 "the dimensional check failed for this calculation", where)
-        for out_name, out in (calc.get("output") or {}).items():
+        for out_name, out in (calc.get("output") if isinstance(calc.get("output"), dict) else {}).items():
             if isinstance(out, dict) and _is_number(out.get("value"))                     and not _finite(out["value"]):
                 add("error", "E_NAN",
                     f"output {out_name!r} is not finite", where)
+            if units is not None and isinstance(out, dict) \
+                    and isinstance(out.get("unit"), str):
+                try:
+                    units.parse_unit(out["unit"])
+                except ValueError as exc:
+                    add("error", "E_UNIT_UNKNOWN",
+                        f"output {out_name!r} unit {out['unit']!r} is "
+                        f"not known: {exc}", where)
 
     register = ledger["register"]
     if isinstance(register, list):
@@ -658,15 +736,23 @@ def validate_ledger(ledger, units=None):
             if "units" not in row or row.get("units") is None:
                 add("error", "E_REGISTER_INCOMPLETE",
                     "register row is missing units", where)
+            elif units is not None and isinstance(row.get("units"), str) \
+                    and row["units"].strip():
+                try:
+                    units.parse_unit(row["units"])
+                except ValueError as exc:
+                    add("error", "E_UNIT_UNKNOWN",
+                        f"register units {row['units']!r} is not known: "
+                        f"{exc}", where)
             if isinstance(row.get("evidence_ids"), (list, tuple)):
                 for eid in row["evidence_ids"]:
-                    if eid not in evidence_ids:
+                    if _scalar_id(eid) is None or eid not in evidence_ids:
                         add("error", "E_EVIDENCE_REF_MISSING",
                             f"register row references unknown evidence {eid!r}",
                             where)
             if isinstance(row.get("calc_ids"), (list, tuple)):
                 for cid in row["calc_ids"]:
-                    if cid not in calc_ids:
+                    if _scalar_id(cid) is None or cid not in calc_ids:
                         add("error", "E_CALC_MISSING",
                             f"register row references unknown calc {cid!r}",
                             where)
@@ -674,8 +760,8 @@ def validate_ledger(ledger, units=None):
     deliverables = ledger.get("deliverables") or {}
     if isinstance(deliverables, dict):
         for path, names in deliverables.items():
-            for name in names or []:
-                param = params.get(name)
+            for name in (names if isinstance(names, (list, tuple)) else []):
+                param = params.get(name) if _scalar_id(name) is not None else None
                 if param is None:
                     add("error", "E_INPUT_MISSING",
                         f"deliverable {path} traces to unknown parameter "
@@ -719,13 +805,13 @@ def register_coverage(ledger, families=None):
             "pass_rate": (passed / total) if total else 1.0,
         }
     keys = [f["key"] for f in families if isinstance(f, dict)
-            and f.get("key")]
+            and _scalar_id(f.get("key")) is not None]
     covered_rows = set()
     register = ledger.get("register") or []
     if isinstance(register, list):
         for row in register:
             if isinstance(row, dict):
-                covered_rows.update(row.get("items") or [])
+                covered_rows.update(_id_list(row.get("items")))
     missing = [key for key in keys if key not in covered_rows]
     total = len(keys)
     covered = total - len(missing)
@@ -744,6 +830,7 @@ def ledger_summary(ledger, max_chars=4000):
     the file. The brief carries counts, the unit system, open risks,
     and the validation verdict so the next stage knows what to fix.
     """
+    normalize_ledger_sections(ledger)
     if not isinstance(ledger, dict):
         return "(no ledger)"
     params = ledger.get("parameters") or {}
@@ -972,7 +1059,7 @@ def audit_sourced_parameters(ledger: Mapping[str, Any]) -> dict[str, Any]:
     missing: list[str] = []
 
     for name, param in entries:
-        if param.get("provenance") not in SOURCED_PROVENANCES:
+        if _scalar_id(param.get("provenance")) is None or param.get("provenance") not in SOURCED_PROVENANCES:
             continue
         total_sourced += 1
         eids = [

@@ -225,6 +225,8 @@ class UnifiedCritic:
         ordered: list[str] = []
         for fn in self.detectors.values():
             for flag in fn(payload):
+                if not isinstance(flag, str):
+                    continue
                 if flag not in seen:
                     seen.add(flag)
                     ordered.append(flag)

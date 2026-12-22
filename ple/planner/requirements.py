@@ -33,9 +33,16 @@ MANDATORY_KEYWORDS: Final[tuple[str, ...]] = (
 
 # Heuristics for detecting missing critical specifications that the model
 # MUST NOT silently invent (Rev 4.0 §8.2).
+# Case-sensitive on purpose: with IGNORECASE the article "a" and the
+# preposition "in" matched A/in, so MISSING_UNITS never fired on prose
+# (unit audit). Single-letter units require their SI case, and "in"
+# (inch) only counts next to a number.
 _UNIT_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"\b(mm|cm|m|km|in|ft|kg|g|lb|kN|N|MPa|kPa|Pa|psi|kW|MW|kVA|V|A|Hz|°C|K|L/s|m3/s|CFM|GPM|USD|CNY)\b",
-    re.IGNORECASE,
+    r"(?:\b(?:mm|cm|km|ft|kg|lb|kN|MN|MPa|kPa|GPa|Pa|bar|psi|ksi|psf|ksf|"
+    r"kip|kW|MW|GW|kVA|MVA|kA|kV|Hz|kHz|degC|degF|L/s|m3/s|m3/h|kg/m3|"
+    r"CFM|GPM|cfm|gpm|kWh|tonne|USD|CNY)\b"
+    r"|\d\s*(?:m|g|N|V|A|W|K|L|in|%|°C|°F)\b"
+    r"|\b(?:SI|imperial|metric)\s+units?\b)",
 )
 _STANDARD_EDITION_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?:19\d{2}|20\d{2}|Rev\.?\s*\d+(?:\.\d+)?|Ed\.?\s*\d+|v\d+(?:\.\d+)?|\d{4}版)",

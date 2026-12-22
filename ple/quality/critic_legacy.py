@@ -211,9 +211,35 @@ def _check_units_coordinates(ledger, deliverables, findings):
                 f"parameter {name!r} has an unparsable unit {unit!r}: "
                 f"{exc}",
             ))
+    for index, row in enumerate(ledger.get("register") or []):
+        if not isinstance(row, dict):
+            continue
+        row_unit = row.get("units")
+        if isinstance(row_unit, str) and row_unit.strip():
+            try:
+                units.parse_unit(row_unit)
+            except units.DimensionalError as exc:
+                findings.append(_finding(
+                    "units_coordinates", "error", f"register[{index}]",
+                    None,
+                    f"register row has an unparsable unit "
+                    f"{row_unit!r}: {exc}",
+                ))
     for calc in ledger.get("calculations") or []:
         if not isinstance(calc, dict):
             continue
+        for out_name, out in (calc.get("output") or {}).items():
+            if isinstance(out, dict) and isinstance(out.get("unit"), str) \
+                    and out["unit"].strip():
+                try:
+                    units.parse_unit(out["unit"])
+                except units.DimensionalError as exc:
+                    findings.append(_finding(
+                        "units_coordinates", "error",
+                        f"calculations.{calc.get('calc_id', '?')}", None,
+                        f"calculation output {out_name!r} has an "
+                        f"unparsable unit {out['unit']!r}: {exc}",
+                    ))
         if calc.get("unit_check") != "pass":
             findings.append(_finding(
                 "units_coordinates", "error",
@@ -352,6 +378,8 @@ def run_critic(ledger, deliverables, plan):
         Empty means nothing was flagged -- not that every item was
         verified.
     """
+    from ..engineering.ledger import normalize_ledger_sections
+    normalize_ledger_sections(ledger)
     ledger = ledger or {}
     deliverables = deliverables or {}
     plan = plan or {}

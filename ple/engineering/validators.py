@@ -49,7 +49,8 @@ def _scenario_ids(ledger_dict):
     for entry in ledger_dict.get("scenarios") or []:
         if isinstance(entry, str):
             ids.append(entry)
-        elif isinstance(entry, dict) and entry.get("scenario_id"):
+        elif isinstance(entry, dict) and isinstance(
+                entry.get("scenario_id"), (str, int, float)):
             ids.append(entry["scenario_id"])
     return ids
 
@@ -65,12 +66,15 @@ def check_scenarios_complete(ledger_dict):
     across 12 scenarios is how the wind trial lost its scenario
     families.
     """
+    ledger.normalize_ledger_sections(ledger_dict)
     issues = []
     if not isinstance(ledger_dict, dict):
         return [_issue("error", "V_SCHEMA",
                        "ledger must be a JSON object", "")]
     scenario_ids = _scenario_ids(ledger_dict)
-    params = ledger_dict.get("parameters") or {}
+    params = ledger_dict.get("parameters")
+    if not isinstance(params, dict):
+        params = {}
     for name, param in params.items():
         if not isinstance(param, dict):
             continue
@@ -127,6 +131,15 @@ def check_cross_table(entries, abs_tol=DEFAULT_ABS_TOL,
                 f"{label!r} reports a non-numeric value", where))
             continue
         converted = value
+        if (unit is None) != (base_unit is None) \
+                or (unit is not None and base_unit is not None
+                    and (str(unit) == "") != (str(base_unit) == "")):
+            issues.append(_issue(
+                "error", "V_CROSS_TABLE_MISMATCH",
+                f"{label!r} unit {unit!r} cannot be compared with "
+                f"{base_label!r} unit {base_unit!r}: one side states "
+                "no unit", where))
+            continue
         if unit is not None and base_unit is not None \
                 and str(unit) != str(base_unit):
             try:
@@ -209,7 +222,9 @@ def check_catalogue(ledger_dict, catalogue, abs_tol=DEFAULT_ABS_TOL,
         return [_issue("error", "V_SCHEMA",
                        "ledger must be a JSON object", "")]
     catalogue = catalogue or {}
-    params = ledger_dict.get("parameters") or {}
+    params = ledger_dict.get("parameters")
+    if not isinstance(params, dict):
+        params = {}
     for name, param in params.items():
         if not isinstance(param, dict):
             continue
@@ -220,8 +235,9 @@ def check_catalogue(ledger_dict, catalogue, abs_tol=DEFAULT_ABS_TOL,
         code = ref.get("code")
         field = ref.get("field")
         entry = catalogue.get(code) if isinstance(catalogue, dict) \
-            else None
-        if not isinstance(entry, dict) or field not in entry:
+            and isinstance(code, (str, int, float)) else None
+        if not isinstance(entry, dict) or not isinstance(
+                field, (str, int, float)) or field not in entry:
             issues.append(_issue(
                 "error", "V_CATALOGUE_MISMATCH",
                 f"catalogue has no entry for {code!r} / {field!r}",

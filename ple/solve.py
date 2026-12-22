@@ -37,11 +37,13 @@ import math
 import re
 import shlex
 import tempfile
+import traceback
 from pathlib import Path
 from types import ModuleType
 
 from .agent import agent, conversation
 from .artifact_check import ArtifactFinalizer
+from .quality.artifact_check import build_failure_report, can_finish
 from .config import (
     CHECK_SHARE,
     LEDGER_FILENAME,
@@ -117,7 +119,29 @@ MAX_PLAN_GATE_REPAIRS = 2
 
 # P4 fix5: bounded repair rounds for the pre-delivery gate before
 # degrading with disclosed limitations (never a blank submission).
-MAX_DELIVERY_GATE_ROUNDS = 2
+# 2026-12-18 fix 4 (register-gate review): rounds are adaptive, not a
+# fixed 2 -- error counts fell only part-way per round (17->13, 9->4)
+# and two rounds never converged on constraint-heavy tasks. Keep
+# repairing while the error count is still falling, up to this cap;
+# stop early when a round fails to reduce errors. The time-share
+# guard in the loop remains the hard stop.
+MAX_DELIVERY_GATE_ROUNDS = 4
+
+
+def delivery_gate_should_continue(prev_errors, new_errors, rounds_done,
+                                  max_rounds=MAX_DELIVERY_GATE_ROUNDS):
+    """Adaptive delivery-gate repair decision (2026-12-18 fix 4).
+
+    Continue only while errors remain, the round cap is not reached,
+    and the last round actually reduced the error count. Equal or
+    rising errors mean the repair prompt is not converging -- stop
+    and degrade with disclosed limitations instead of burning quota.
+    """
+    if new_errors <= 0:
+        return False
+    if rounds_done >= max_rounds:
+        return False
+    return new_errors < prev_errors
 
 
 class _RawSessionAdapter:
@@ -334,7 +358,9 @@ async def _read_ledger(session):
         return None, f"ledger is not valid JSON: {exc}"
     if not isinstance(ledger, dict):
         return None, "ledger is not a JSON object"
-    return ledger, None
+    # Model type drift: dict-shaped list sections (T05 KeyError: 0)
+    # normalized once at the read boundary for every consumer.
+    return ledger_mod.normalize_ledger_sections(ledger), None
 
 
 def _solver_output_mapping(outputs):
@@ -419,15 +445,19 @@ async def _merge_solver_records_into_container_ledger(session, records):
             f"({error}); solver records kept harness-side only"
         )
         return []
+    # Scalar-only: model-written dict/list ids must not hash-crash
+    # the merge (T28 2026-12-17 unhashable dict).
     existing_ev = {
         entry.get("evidence_id")
         for entry in (ledger.get("evidence") or [])
         if isinstance(entry, dict)
+        and isinstance(entry.get("evidence_id"), (str, int, float))
     }
     existing_calc = {
         entry.get("calc_id")
         for entry in (ledger.get("calculations") or [])
         if isinstance(entry, dict)
+        and isinstance(entry.get("calc_id"), (str, int, float))
     }
     merged_ids = []
     for ev_entry, calc_entry, evidence_id in records:
@@ -463,15 +493,20 @@ def _merge_solver_records_into_local_ledger(ledger, records):
     """
     if ledger is None:
         return
+    ledger_mod.normalize_ledger_sections(ledger)
+    # Scalar-only: model-written dict/list ids must not hash-crash
+    # the merge (T28 2026-12-17 unhashable dict).
     existing_ev = {
         entry.get("evidence_id")
         for entry in (ledger.get("evidence") or [])
         if isinstance(entry, dict)
+        and isinstance(entry.get("evidence_id"), (str, int, float))
     }
     existing_calc = {
         entry.get("calc_id")
         for entry in (ledger.get("calculations") or [])
         if isinstance(entry, dict)
+        and isinstance(entry.get("calc_id"), (str, int, float))
     }
     for ev_entry, calc_entry, evidence_id in records:
         if evidence_id not in existing_ev:
@@ -671,6 +706,44 @@ async def _generate_deliverables(session, task_plan, ledger):
         + (f" (exit {result.get('exit_code')}, "
            f"output: {output[:300]})" if output else
            f" (exit {result.get('exit_code') if isinstance(result, dict) else '?'})")
+    ]
+
+
+async def _delivery_gate_states(session, task_plan, label="delivery gate"):
+    """Deliverable landing states for run_delivery_gate (fix6).
+
+    Same ArtifactFinalizer the final check uses, so gate and final
+    verdict share one source of truth. On error (2026-12-19 merge):
+    never silently deactivate the landing check -- return synthetic
+    not-landed states for every planned deliverable so the gate
+    reports the failure instead of passing blind.
+    """
+    try:
+        results = await ArtifactFinalizer(session, task_plan).check_all()
+    except (SessionCancelledError, SessionWrapupError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - report, never silent-pass
+        await session.log(f"{label}: deliverable check failed: {exc}")
+        return [
+            {
+                "path": str(getattr(item, "path", "") or ""),
+                "exists": False,
+                "non_empty": False,
+                "sections_missing": list(
+                    getattr(item, "required_sections", None) or []),
+                "check_error": f"{type(exc).__name__}: {exc}",
+            }
+            for item in (getattr(task_plan, "deliverables", None) or [])
+        ]
+    return [
+        {
+            "path": str(getattr(r, "path", "") or ""),
+            "exists": bool(getattr(r, "exists", False)),
+            "non_empty": bool(getattr(r, "non_empty", False)),
+            "sections_missing": list(
+                getattr(r, "sections_missing", None) or []),
+        }
+        for r in results or []
     ]
 
 
@@ -1236,7 +1309,8 @@ async def _run_staged(session, task, task_plan, plan_rendered,
             )
         await session.log(
             f"critic: {len(critic_findings)} finding(s)")
-        calcs = ledger.get("calculations") or []
+        calcs = [c for c in ledger_mod.normalize_ledger_sections(
+            ledger).get("calculations") or [] if isinstance(c, dict)]
         # P3-D6: log multipath decision before pairwise arbitration.
         # Decision is recorded only; skipping arbitration when required=False
         # is a P4 behavior change and is intentionally not applied here.
@@ -1419,7 +1493,7 @@ async def _run_script_deliverable(session, path, others) -> list[str]:
 # files in the container (stdlib only; openpyxl used when present,
 # zip-XML text otherwise) and judged by ple.quality.register_gate.
 _EXTRACT_CODE = r"""
-import csv, io, json, re, sys, zipfile
+import csv, html, io, json, re, sys, zipfile
 out = {}
 for path in sys.argv[1:]:
     entry = {"text": "", "sheets": [], "header": [], "rows": [],
@@ -1462,7 +1536,7 @@ for path in sys.argv[1:]:
                         texts.append(re.sub(
                             "<[^>]+>", " ",
                             z.read(name).decode("utf-8", "replace")))
-                entry["text"] = "\n".join(texts)[:262144]
+                entry["text"] = html.unescape("\n".join(texts))[:262144]
         elif low.endswith((".md", ".txt", ".json", ".yaml", ".yml",
                            ".dxf", ".ifc", ".py")):
             entry["text"] = open(
@@ -1495,6 +1569,7 @@ def _fix4_gaps(task_plan, extracted, constraints) -> list[str]:
   register_text = ""
   register_rows = 0
   register_name = "constraint register"
+  register_present = False
   for item in task_plan.deliverables:
     entry = extracted.get(item.path) or {}
     text = str(entry.get("text") or "")
@@ -1505,6 +1580,7 @@ def _fix4_gaps(task_plan, extracted, constraints) -> list[str]:
         item.path, fmt, getattr(item, "required_sections", None) or [],
         entry, verification=getattr(item, "verification", "") or ""))
     if "register" in Path(item.path).name.lower():
+      register_present = True
       register_text = text
       register_name = item.path
       rows = entry.get("rows") or []
@@ -1516,7 +1592,10 @@ def _fix4_gaps(task_plan, extracted, constraints) -> list[str]:
       elif text:
         register_rows = sum(
             1 for line in text.splitlines() if line.strip())
-  if constraints and register_text:
+  # 2026-12-19 merge: a planned register that is missing/empty must
+  # report a gap, not silently pass (old: `if constraints and
+  # register_text`). No register in plan -> no register gate.
+  if constraints and register_present:
     gaps.extend(register_gate_mod.register_coverage_gaps(
         register_text, register_rows, constraints,
         register_name=register_name))
@@ -1719,6 +1798,8 @@ async def solve(session):
     # P2-D5 (D1 leftover): record FAILED transition on unhandled crash in solve(),
     # mirroring drive_fsm(), then re-raise so callers still report the error.
     await session.log(f"fsm: unhandled exception ({type(exc).__name__}): {exc}")
+    await session.log("fsm traceback:\n" + "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__))[-4000:])
     if hasattr(RunState, "FAILED") and not getattr(fsm, "is_terminal", False):
       try:
         fsm.transition(
@@ -2140,14 +2221,26 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
   # after the worker finishes (both staged and legacy paths) and before
   # the verifier loop. Branch-endpoint coverage, collision/clearance
   # self-check, and constraint-scaled ledger completeness. Errors trigger
-  # up to MAX_DELIVERY_GATE_ROUNDS repair rounds; unresolved errors
-  # degrade gracefully with disclosed limitations.
+  # adaptive repair rounds (2026-12-18 fix 4: continue while errors
+  # fall, cap MAX_DELIVERY_GATE_ROUNDS, time-share guard unchanged);
+  # unresolved errors degrade gracefully with disclosed limitations.
+  gate_landing_errors = []
+  gate_errors = []
+  gate_rounds_done = 0
+  gate_failure_report = ""
   if task_plan is not None:
     ledger, ledger_err = await _read_ledger(session)
     if ledger is None:
       await session.log(f"delivery gate: {ledger_err}")
+    deliverable_states = await _delivery_gate_states(session, task_plan)
+    mcp_write_log = (
+        list(getattr(dispatcher, "write_log", None) or [])
+        if dispatcher is not None else None
+    )
     gate_issues, gate_report_lines = delivery_gate_mod.run_delivery_gate(
-        task_plan, ledger
+        task_plan, ledger,
+        deliverable_states=deliverable_states,
+        mcp_write_log=mcp_write_log,
     )
     gate_errors = [i for i in gate_issues if i.get("severity") == "error"]
     await session.log(
@@ -2157,6 +2250,7 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
     for gate_round in range(MAX_DELIVERY_GATE_ROUNDS):
       if not gate_errors or not time_for(until(CHECK_SHARE / 2)):
         break
+      prev_gate_error_count = len(gate_errors)
       if work is None:
         work = conversation(
             WORKER,
@@ -2167,7 +2261,7 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
       work.append({
           "role": "user",
           "content": (
-              delivery_gate_mod.repair_prompt(gate_issues)
+              delivery_gate_mod.repair_prompt(gate_issues, task_plan, ledger)
               + "\n\nFix these issues, update the ledger and affected "
               "files, then reply with your updated summary."
           ),
@@ -2189,20 +2283,65 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
         await session.log(
             f"delivery gate (round {gate_round + 1}): {ledger_err}"
         )
+      deliverable_states = await _delivery_gate_states(
+          session, task_plan,
+          label=f"delivery gate (round {gate_round + 1})")
+      mcp_write_log = (
+          list(getattr(dispatcher, "write_log", None) or [])
+          if dispatcher is not None else None
+      )
       gate_issues, gate_report_lines = delivery_gate_mod.run_delivery_gate(
-          task_plan, ledger
+          task_plan, ledger,
+          deliverable_states=deliverable_states,
+          mcp_write_log=mcp_write_log,
       )
       gate_errors = [i for i in gate_issues if i.get("severity") == "error"]
+      gate_rounds_done = gate_round + 1
       await session.log(
           f"delivery gate after repair round {gate_round + 1}: "
           f"{len(gate_errors)} error(s), "
           f"{len(gate_issues) - len(gate_errors)} warning(s)"
       )
+      if not delivery_gate_should_continue(
+          prev_gate_error_count, len(gate_errors), gate_rounds_done
+      ):
+        if gate_errors:
+          await session.log(
+              "delivery gate: stopping repair rounds "
+              f"({prev_gate_error_count} -> {len(gate_errors)} error(s) "
+              f"after round {gate_rounds_done}; not converging or "
+              "round cap reached)"
+          )
+        break
+    if gate_errors:
+      # 2026-12-19 merge: unresolved gate errors must ship with an
+      # explicit failure report; can_finish is the code predicate
+      # (errors==0, or round cap reached + report present). Adaptive
+      # early stop (not converging / time guard) also lands here:
+      # report is generated either way, never silent degradation.
+      gate_failure_report = build_failure_report(
+          gate_errors=gate_errors,
+          repair_round=gate_rounds_done,
+          max_repair_rounds=MAX_DELIVERY_GATE_ROUNDS,
+      )
+      await session.log(
+          "delivery gate: "
+          f"{len(gate_errors)} unresolved error(s) after "
+          f"{gate_rounds_done} repair round(s); failure report "
+          f"{'generated' if gate_failure_report else 'EMPTY'}; "
+          "can_finish="
+          f"{can_finish(gate_errors, gate_rounds_done, MAX_DELIVERY_GATE_ROUNDS, gate_failure_report)}"
+      )
+    gate_landing_errors = [
+        i for i in gate_errors
+        if i.get("code") in (
+            "DG_DELIVERABLE_NOT_LANDED", "DG_RUBRIC_SECTION_MISSING")
+    ]
     gate_block_lines = list(gate_report_lines)
     if gate_errors:
       gate_block_lines.append(
           "Delivery gate degraded (unresolved errors after "
-          f"{MAX_DELIVERY_GATE_ROUNDS} repair round(s) or time limit; "
+          f"{gate_rounds_done} repair round(s) or time limit; "
           "continuing with disclosed limitations):"
       )
       for item in gate_errors:
@@ -2311,13 +2450,28 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
     try:
       finalizer = ArtifactFinalizer(session, task_plan)
       results = await finalizer.check_all()
-      final = finalizer.build_final_message(summary or "", results)
+      final = finalizer.build_final_message(
+          summary or "", results,
+          gate_errors=gate_errors or None,
+          failure_report=gate_failure_report or None,
+      )
       session.final_message = final
+      passed_count = sum(1 for r in results if r.passed)
       await session.log(
           "final check:"
-          f" {sum(1 for r in results if r.passed)}/{len(results)}"
+          f" {passed_count}/{len(results)}"
           " deliverables passed"
       )
+      # Fix6 verdict unification: gate landing errors vs final check.
+      # Files may legitimately change in verifier fix rounds, so a
+      # mismatch is logged and the final (fresh) check is authoritative.
+      if bool(gate_landing_errors) == (passed_count == len(results)) \
+          and results:
+        await session.log(
+            "final check vs delivery gate conflict: gate landing "
+            f"errors={len(gate_landing_errors)}, final "
+            f"{passed_count}/{len(results)} passed; final check "
+            "authoritative")
     except (SessionCancelledError, SessionWrapupError):
       raise
     except Exception as exc:  # noqa: BLE001 - keep the worker summary

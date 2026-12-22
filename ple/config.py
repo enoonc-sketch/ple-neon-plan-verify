@@ -49,7 +49,7 @@ DEFAULT_MAX_RETRIES: int = 4
 # Historical retry schedule (P1): seven waits totalling ~16 min; the free
 # model went down for longer than the old 5-wait total during the wind
 # re-run, so the agent loop depends on this long schedule.
-DEFAULT_RETRY_WAITS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0, 240.0, 480.0)
+DEFAULT_RETRY_WAITS: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0, 60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 300.0, 300.0)
 
 # Budget split constants (consistent with canonical BudgetSplit: 0.10/0.65/0.17/0.08).
 BUDGET_SPLIT_PLAN: float = 0.10

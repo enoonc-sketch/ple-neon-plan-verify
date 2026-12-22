@@ -65,7 +65,7 @@ def build_t29_requirement_mapper() -> RequirementMapper:
         summary = art.get("summary_json", {})
         zones: list[dict[str, Any]] = summary.get("zones", []) if isinstance(summary, dict) else []
         patterns = {str(z.get("selected_pattern")) for z in zones if not z.get("is_local_special")}
-        gauges = {z.get("gauge") for z in zones if not z.get("is_local_special")}
+        gauges = {z.get("gauge") for z in zones if not z.get("is_local_special") and isinstance(z.get("gauge"), (str, int, float))}
         if len(gauges) != 1:
             return False, f"Main roof gauges not uniform: {gauges}"
         if len(zones) >= 2 and len(patterns) < 2:

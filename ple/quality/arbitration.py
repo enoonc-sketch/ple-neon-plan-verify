@@ -168,8 +168,12 @@ def _inputs_differ(calc_a, calc_b):
         return inputs_a != inputs_b
     if isinstance(inputs_a, dict) or isinstance(inputs_b, dict):
         return True
-    set_a = set(inputs_a or [])
-    set_b = set(inputs_b or [])
+    def _scalar_set(v):
+        if not isinstance(v, (list, tuple, set)):
+            return set()
+        return {x for x in v if isinstance(x, (str, int, float))}
+    set_a = _scalar_set(inputs_a)
+    set_b = _scalar_set(inputs_b)
     return set_a != set_b
 
 
@@ -214,7 +218,7 @@ def _affected_deliverables(ledger, failed_names):
     failed_set = set(failed_names)
     affected = []
     for path, params in deliverables.items():
-        if isinstance(params, (list, tuple, set)) and (set(params) & failed_set):
+        if isinstance(params, (list, tuple, set)) and ({p for p in params if isinstance(p, (str, int, float))} & failed_set):
             affected.append(path)
     return sorted(affected)
 

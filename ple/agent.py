@@ -6,6 +6,7 @@ an optional ``mcp`` dispatcher that is passed through to ``run_tool``
 """
 
 import asyncio
+import os
 
 import openai
 
@@ -57,6 +58,46 @@ def marked(messages):
   return out
 
 
+class QuotaExhausted(RuntimeError):
+  """Both keys rate/quota-limited: stop batch, defer to quota reset."""
+
+
+_429_STREAK = [0]
+_429_WAIT_TOTAL = [0.0]
+# Fast-stop budget for 429s: per-minute limits clear in <~60s and key
+# rotation usually clears sooner; daily-quota exhaustion never clears
+# within a run, so cap total 429 sleep instead of the 1665s ladder
+# (T12/T15/T03 burned ~39/52/29 min each on 2026-12-17).
+_429_MAX_STREAK = 4        # consecutive 429s across both keys
+_429_MAX_WAIT_S = 120.0    # cumulative 429 sleep per streak
+_DAILY_QUOTA_MARKERS = ("perday", "per day", "daily", "GenerateRequestsPerDay")
+
+
+def _is_daily_quota(exc):
+  text = str(exc)
+  return any(m.lower() in text.lower() for m in _DAILY_QUOTA_MARKERS)
+
+
+_KEY_IDX = [0]
+def _rotate_key(session=None):
+  """Rotate OPENAI_API_KEY <-> GEMINI_API_KEY_2 on 429/5xx (2026-12-17).
+
+  Two free keys are attached as Kaggle secrets; the runner exports both.
+  A 429 on one key (quota) or a 503 spike often clears on the other.
+  Never prints key values."""
+  keys = [os.environ.get("OPENAI_API_KEY"), os.environ.get("GEMINI_API_KEY_2")]
+  keys = [k for k in keys if k]
+  if len(keys) < 2 or client is None:
+    return False
+  _KEY_IDX[0] = (_KEY_IDX[0] + 1) % len(keys)
+  try:
+    client.api_key = keys[_KEY_IDX[0]]
+  except Exception:
+    return False
+  print(f"[harness] rotated api key -> slot {_KEY_IDX[0]}", flush=True)
+  return True
+
+
 async def recover(session, messages, exc, waits, until):
   """Handles a failed model call and returns whether to retry.
 
@@ -76,6 +117,17 @@ async def recover(session, messages, exc, waits, until):
     `True` to retry the call, `False` to re-raise.
   """
   status = getattr(exc, "status_code", None)  # None: no HTTP answer
+  if status == 429:
+    _429_STREAK[0] += 1
+    if _is_daily_quota(exc):
+      raise QuotaExhausted(
+          f"daily quota exhausted (429): {str(exc)[:200]}") from exc
+    if _429_STREAK[0] >= _429_MAX_STREAK:
+      raise QuotaExhausted(
+          f"429 on both keys x{_429_STREAK[0]}; quota likely exhausted, "
+          f"deferring to reset: {str(exc)[:200]}") from exc
+  if status in (429, 500, 502, 503, 504):
+    _rotate_key(session)  # fire-and-forget sync helper; logs via print
   if status == 400 and CONTEXT_FULL.search(str(exc)):
     return await shorten(session, messages)
   wait = next(waits, None)
@@ -83,6 +135,13 @@ async def recover(session, messages, exc, waits, until):
       status is None or status in (408, 409, 429) or status >= 500
   ):
     return False
+  if status == 429:
+    wait = min(wait, 30.0)  # short probe; long ladder only wastes hours
+    if _429_WAIT_TOTAL[0] + wait > _429_MAX_WAIT_S:
+      raise QuotaExhausted(
+          f"429 wait budget {_429_MAX_WAIT_S:.0f}s exhausted; deferring "
+          f"to quota reset: {str(exc)[:200]}") from exc
+    _429_WAIT_TOTAL[0] += wait
   left = session.time_left()
   if left is not None and left > until:
     wait = min(wait, left - until)
@@ -202,6 +261,8 @@ async def agent(session, messages, tools, until, final=False, mcp=None,
         continue
       raise
     waits = iter(RETRY_WAITS)
+    _429_STREAK[0] = 0
+    _429_WAIT_TOTAL[0] = 0.0
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await session.usage(
@@ -220,8 +281,9 @@ async def agent(session, messages, tools, until, final=False, mcp=None,
     # sent back as returned: Gemini refuses a tool call without its thought
     # signature
     turn = message.model_dump(exclude_none=True)
-    if wrap_up or not message.tool_calls:
-      turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
+    if wrap_up or not message.tool_calls or cut:
+      had_tool_calls = bool(message.tool_calls)
+      turn.pop("tool_calls", None)  # calls made at wrap-up or cut off are not run
       if message.content:
         # a fix round, or the request to go on after a cut-off reply, continues
         # from this answer
@@ -229,14 +291,21 @@ async def agent(session, messages, tools, until, final=False, mcp=None,
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
         return text
       nudges, head = nudges + 1, text
-      messages.append({
-          "role": "user",
-          "content": (
-              "Your reply was cut off; continue where it stopped."
-              if cut
-              else "Continue, and finish with your answer."
-          ),
-      })
+      if cut and had_tool_calls:
+        await session.log(
+            "tool call truncated (finish_reason=length); skipped execution"
+        )
+        nudge = (
+            "Your tool call was truncated at the output token limit and was"
+            " NOT executed. Do not resend the entire payload in one call;"
+            " split large writes into chunks of ~8000 characters or less, one"
+            " chunk per tool call."
+        )
+      elif cut:
+        nudge = "Your reply was cut off; continue where it stopped."
+      else:
+        nudge = "Continue, and finish with your answer."
+      messages.append({"role": "user", "content": nudge})
       continue
     nudges, head = 0, ""
     messages.append(turn)
@@ -247,9 +316,30 @@ async def agent(session, messages, tools, until, final=False, mcp=None,
       content = await _tools.run_tool(
           session, call["function"], mcp=mcp, guard=guard
       )
-      messages.append(
-          {"role": "tool", "tool_call_id": call["id"], "content": content}
-      )
+      # Gemini OpenAI-compat endpoint rejects image_url parts inside a
+      # tool-role message (400 Invalid content part type: image_url,
+      # T21 2026-12-17). Tool message carries text only; image parts
+      # follow in a user message, where image_url data URLs are valid.
+      if isinstance(content, list):
+        text_parts = [pt.get("text", "") for pt in content
+                      if isinstance(pt, dict) and pt.get("type") == "text"]
+        img_parts = [pt for pt in content
+                     if isinstance(pt, dict) and pt.get("type") != "text"]
+        messages.append({
+            "role": "tool", "tool_call_id": call["id"],
+            "content": "\n".join(text_parts) or "(image attached next)",
+        })
+        if img_parts:
+          messages.append({
+              "role": "user",
+              "content": [{"type": "text",
+                           "text": "Image from the tool result above:"},
+                          *img_parts],
+          })
+      else:
+        messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": content}
+        )
     if left is not None:
       time_hint = (
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
