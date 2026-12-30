@@ -347,6 +347,33 @@ def parse_plan(text: str) -> tuple[TaskPlan | None, list[str]]:
     except json.JSONDecodeError as exc:
         return None, [f"plan is not valid JSON: {exc}"]
     errors = validate_plan(data)
+    if errors and isinstance(data, dict) and data.get("generation") is not None:
+        # 2026-12-25: generation is optional, deliverables are the
+        # contract. A bad generation spec (T15: outputs[0].format
+        # 'zip', which the generator cannot produce) previously
+        # rejected the WHOLE plan, so the run fell back to free text
+        # and the delivery gate + final check were skipped entirely
+        # (no gate/final log lines at all). Salvage: drop generation
+        # outputs the generator cannot produce; if none survive (or
+        # the spec is malformed in another way), drop the generation
+        # spec and keep the structured plan.
+        salvaged = dict(data)
+        gen = data.get("generation")
+        outputs = gen.get("outputs") if isinstance(gen, dict) else None
+        kept = [
+            o for o in outputs
+            if isinstance(o, dict)
+            and isinstance(o.get("format"), str)
+            and o["format"].strip().lower() in GENERATION_FORMATS
+        ] if isinstance(outputs, list) else []
+        if kept and len(kept) < len(outputs):
+            salvaged["generation"] = {**gen, "outputs": kept}
+        else:
+            salvaged["generation"] = None
+        salvage_errors = validate_plan(salvaged)
+        if not salvage_errors:
+            data = salvaged
+            errors = []
     if errors:
         return None, errors
     deliverables = [

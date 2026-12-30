@@ -126,12 +126,21 @@ def _parse_ls_size(output: str, path: str, notes: list[str]) -> int | None:
 
 
 def _ooxml_extract_command(quoted_path: str) -> str:
+    # Attribute values must survive extraction: an xlsx worksheet name
+    # lives only in workbook.xml as <sheet name="WEIGHTS" .../>, so
+    # stripping whole tags made sheet-name rubric sections invisible
+    # and unfixable by renaming/adding sheets (ple-batch-1226b
+    # T28/T29: sheets existed, gate still reported them missing).
     code = (
         "import sys, zipfile, re, html; "
         "z = zipfile.ZipFile(sys.argv[-1]); "
-        "sys.stdout.write(html.unescape(' '.join(re.sub('<[^>]+>', ' ', "
-        "z.read(n).decode('utf-8', 'replace')) "
-        "for n in z.namelist() if n.endswith('.xml'))))"
+        "xmls = [z.read(n).decode('utf-8', 'replace') "
+        "for n in z.namelist() if n.endswith('.xml')]; "
+        "q = chr(34); "
+        "attrs = ' '.join(a for x in xmls "
+        "for a in re.findall('=' + q + '([^' + q + ']*)' + q, x)); "
+        "text = ' '.join(re.sub('<[^>]+>', ' ', x) for x in xmls); "
+        "sys.stdout.write(html.unescape(attrs + ' ' + text))"
     )
     return f'python3 -c "{code}" -- {quoted_path}'
 

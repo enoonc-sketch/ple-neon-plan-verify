@@ -373,6 +373,36 @@ def _singular_tokens(text: str) -> set[str]:
     return set(tokens) | {_singularize(t) for t in tokens}
 
 
+def _term_token_seq(term: str) -> list[str]:
+    """Singularized token sequence of a terminal term.
+
+    Terminal terms are extracted from plan text with hyphens/underscores
+    intact (e.g. ``tie-in``), while ledger text is tokenized on every
+    non-alphanumeric character, so ``tie-in`` becomes ``{tie, in}`` and a
+    plain ``term in tokens`` check can never match -- no ledger record
+    shape could ever satisfy a hyphenated term (T25 ple-batch-1225:
+    DG_TERMINAL_COVERAGE_MISSING 1->1 across both repair rounds).
+    Matching therefore compares token sequences, not raw strings.
+    """
+    return [_singularize(t) for t in _tokenize(term)]
+
+
+def _text_matches_term(text: Any, term: str) -> bool:
+    """True when ``term``'s token sequence appears contiguously in text.
+
+    ``tie-in``, ``tie_in`` and ``tie in`` all match term ``tie-in``;
+    scattered tokens (``tie`` ... ``in`` far apart) do not.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    needle = _term_token_seq(term)
+    if not needle:
+        return False
+    haystack = [_singularize(t) for t in _tokenize(text)]
+    n = len(needle)
+    return any(haystack[i:i + n] == needle for i in range(len(haystack) - n + 1))
+
+
 def _get_field(obj: Any, name: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(name, default)
@@ -994,6 +1024,49 @@ def _resolve_noun_pair(w1: str, w2: str | None, *, require_generic: bool = False
     return s1
 
 
+# A count stated as a cap ("Laydown area limit 16 units", "maximum of
+# 8 branch lines", "16 units maximum") is an upper bound, not a
+# connection-coverage obligation: the honest connected count may be
+# below the cap forever, so treating the cap as the required count
+# makes DG_TERMINAL_COVERAGE_SHORTFALL unfixable (ple-batch-1226b T15:
+# limit 16 units vs measured 8, repair 1->1). The cap itself is still
+# policed by hard-compliance evidence, not by terminal coverage.
+_LIMIT_WORDS: frozenset[str] = frozenset({
+    "limit", "limits", "limited", "maximum", "max", "cap", "capped",
+    "ceiling", "exceed", "exceeds", "exceeding",
+})
+_LIMIT_PHRASES: tuple[str, ...] = (
+    "at most", "no more than", "not more than", "up to", "not exceed",
+    "shall not exceed", "must not exceed",
+)
+
+
+def _count_is_cap(text: str, start: int, end: int) -> bool:
+    """True when the ``N <noun>`` match at [start, end) is stated as a cap.
+
+    Only limit wording close to the count counts: within the four words
+    before the number or the two words after the noun phrase, inside the
+    same clause, so an unrelated limit elsewhere in the sentence does
+    not suppress a real coverage requirement.
+    """
+    clause_start = max(
+        text.rfind(sep, 0, start) for sep in (";", ".", "\n")
+    ) + 1
+    before = text[clause_start:start].lower()
+    after_end = len(text)
+    for sep in (";", ".", "\n"):
+        pos = text.find(sep, end)
+        if pos != -1:
+            after_end = min(after_end, pos)
+    after = text[end:after_end].lower()
+    before_words = re.findall(r"[a-z]+", before)[-4:]
+    after_words = re.findall(r"[a-z]+", after)[:2]
+    if _LIMIT_WORDS & set(before_words + after_words):
+        return True
+    window = " ".join(before_words) + " " + " ".join(after_words)
+    return any(phrase in window for phrase in _LIMIT_PHRASES)
+
+
 def extract_terminal_requirements(plan: Any) -> dict[str, dict[str, Any]]:
     """Derives required terminal types and expected counts from plan text.
 
@@ -1023,7 +1096,7 @@ def extract_terminal_requirements(plan: Any) -> dict[str, dict[str, Any]]:
         # 1) "all N [modifier] <noun>"
         for match in _ALL_N_RE.finditer(text):
             count = int(match.group(1))
-            if count <= 0:
+            if count <= 0 or _count_is_cap(text, match.start(), match.end()):
                 continue
             noun = _resolve_noun_pair(match.group(2), match.group(3), require_generic=False)
             if noun:
@@ -1032,7 +1105,7 @@ def extract_terminal_requirements(plan: Any) -> dict[str, dict[str, Any]]:
         # 2) "N [modifier] <generic_noun>"
         for match in _N_GENERIC_RE.finditer(text):
             count = int(match.group(1))
-            if count <= 0:
+            if count <= 0 or _count_is_cap(text, match.start(), match.end()):
                 continue
             noun = _singularize(match.group(3))
             if noun in GENERIC_TERMINAL_NOUNS:
@@ -1057,7 +1130,9 @@ def extract_terminal_requirements(plan: Any) -> dict[str, dict[str, Any]]:
         for location, text in texts:
             for match in term_re.finditer(text):
                 count = int(match.group(1))
-                if count > 0:
+                if count > 0 and not _count_is_cap(
+                    text, match.start(), match.end()
+                ):
                     prev = info["expected_count"]
                     if prev is None or count > prev:
                         info["expected_count"] = count
@@ -1075,7 +1150,7 @@ def _is_count_unit(unit: Any, term: str) -> bool:
     u = unit.strip().lower()
     if u == "":
         return True
-    if _singularize(u) == term:
+    if _singularize(u) == term or _term_token_seq(u) == _term_token_seq(term):
         return True
     return u not in _NON_COUNT_UNITS
 
@@ -1101,12 +1176,12 @@ def _extract_terminal_evidence_from_dict(
         if num is None:
             continue
         if k_low in _CONNECTED_FIELD_KEYS:
-            if entry_matches_term or term in k_tokens:
+            if entry_matches_term or _text_matches_term(str(key), term):
                 direct_conn = float(num)
         elif k_low in _DENOM_FIELD_KEYS:
-            if entry_matches_term or term in k_tokens:
+            if entry_matches_term or _text_matches_term(str(key), term):
                 direct_denom = float(num)
-        elif term in k_tokens and (k_tokens & _CONNECTION_EVIDENCE_TOKENS):
+        elif _text_matches_term(str(key), term) and (k_tokens & _CONNECTION_EVIDENCE_TOKENS):
             if "total" in k_tokens or "expected" in k_tokens or "required" in k_tokens:
                 if direct_denom is None:
                     direct_denom = float(num)
@@ -1141,7 +1216,7 @@ def _extract_terminal_evidence_from_dict(
                     entry_has_conn
                     or bool(_singular_tokens(str(key)) & _CONNECTION_EVIDENCE_TOKENS)
                     or bool(_CONNECTION_CONTEXT_RE.search(val))
-                    or term in _singular_tokens(val)
+                    or _text_matches_term(val, term)
                 ):
                     for num, den in ratios:
                         evidence.append((float(num), float(den), f"{location}.{key}"))
@@ -1151,7 +1226,9 @@ def _extract_terminal_evidence_from_dict(
         subval = data.get(subkey)
         if isinstance(subval, dict):
             sub_tokens = _singular_tokens(" ".join(str(k) for k in subval.keys()))
-            sub_matches = entry_matches_term or (term in sub_tokens)
+            sub_matches = entry_matches_term or any(
+                _text_matches_term(str(k), term) for k in subval.keys()
+            )
             sub_conn = entry_has_conn or bool(sub_tokens & _CONNECTION_EVIDENCE_TOKENS)
             evidence.extend(
                 _extract_terminal_evidence_from_dict(
@@ -1178,7 +1255,11 @@ def _find_terminal_evidence(
         for _, text in all_strings:
             text_tokens.update(_singular_tokens(text))
 
-        entry_matches_term = term in text_tokens
+        entry_matches_term = (
+            _text_matches_term(name, term)
+            or any(_text_matches_term(text, term) for _, text in all_strings)
+            or any(_text_matches_term(path, term) for path, _ in all_strings)
+        )
         entry_has_conn = bool(text_tokens & _CONNECTION_EVIDENCE_TOKENS)
 
         if isinstance(entry, dict):
@@ -2013,6 +2094,16 @@ def _extract_deliverable_text(
         return "\n".join(parts), None
     if ext == ".pdf":
         return _read_pdf_text(path)
+    if ext == ".dxf":
+        # ASCII DXF carries layer names and TEXT/MTEXT wording as plain
+        # lines; without this the gate could only warn "unverifiable"
+        # while the final check reported the sections missing.
+        try:
+            with open(path, "r", encoding="utf-8-sig",
+                      errors="replace") as fh:
+                return fh.read(), None
+        except OSError as exc:
+            return None, f"unreadable dxf ({exc})"
     return None, f"unsupported format {ext or '(no extension)'} for automated inspection"
 
 
@@ -2665,9 +2756,37 @@ def repair_prompt(issues: list[dict[str, str]], plan: Any = None,
     errors = [i for i in issues if i.get("severity") == "error"]
     warnings = [i for i in issues if i.get("severity") != "error"]
 
+    # 2026-12-25: 1224 batch repair rounds burned quota reading
+    # _harness/spec.json + generate.py and rerunning run_generate.py
+    # (T25 12->2->2, T29 8->8) instead of fixing the listed items.
+    # The anti-spec rule previously only appeared for rubric/content
+    # codes, and the header said "before regenerating deliverables",
+    # which invited exactly that detour. State it up front for every
+    # code: the gate re-reads the plan + ledger + deliverable files,
+    # never _harness/spec.json, so editing/guessing from harness
+    # internals cannot clear any error below.
     lines = [
-        "Pre-delivery gate failed. Resolve the issues below and update the "
-        "engineering ledger before regenerating deliverables:",
+        "Pre-delivery gate failed. Fix EACH numbered error below, item "
+        "by item, directly in the deliverable files and in "
+        "engineering_ledger.json (your own build script may rewrite "
+        "them, but the deliverables and ledger on disk are what is "
+        "re-checked):",
+        "",
+        "STRICT repair rules:",
+        "- DO NOT read or modify anything under `_harness/` "
+        "(`_harness/spec.json`, `_harness/generate.py`, "
+        "`_harness/run_generate.py`, `_harness/ledger.json`), do not "
+        "run `_harness/run_generate.py`, and do not guess section "
+        "names or requirements from harness internals. The gate does "
+        "not read `_harness/spec.json`; changing it clears nothing.",
+        "- The exact errors are listed below with their codes -- you "
+        "do not need to rediscover them. Address every numbered item; "
+        "do not spend the round re-exploring the workspace or "
+        "rebuilding deliverables that already pass.",
+        "- After fixing, read each affected deliverable and "
+        "engineering_ledger.json back from disk and verify every "
+        "numbered item is resolved, then reply listing each error "
+        "code and what you changed for it.",
         "",
     ]
 
@@ -2692,16 +2811,55 @@ def repair_prompt(issues: list[dict[str, str]], plan: Any = None,
     codes = {str(i.get("code", "")) for i in issues}
     guidance: list[str] = []
     if codes & {"DG_TERMINAL_COVERAGE_MISSING", "DG_TERMINAL_COVERAGE_SHORTFALL", "DG_TERMINAL_COVERAGE_NO_DENOMINATOR"}:
+        # Name each failing term with its exact record shape: a generic
+        # "<term>" placeholder left the worker guessing how a hyphenated
+        # term (e.g. 'tie-in') should be written into the ledger.
+        failing_terms: list[str] = []
+        for item in issues:
+            if str(item.get("code", "")) not in {
+                "DG_TERMINAL_COVERAGE_MISSING",
+                "DG_TERMINAL_COVERAGE_SHORTFALL",
+                "DG_TERMINAL_COVERAGE_NO_DENOMINATOR",
+            }:
+                continue
+            m = re.search(r"terminal type '([^']+)'", str(item.get("message", "")))
+            if m and m.group(1) not in failing_terms:
+                failing_terms.append(m.group(1))
+        examples = "; ".join(
+            "{\"key\": \"%s_connected\", \"check\": \"%s connected "
+            "coverage\", \"value\": \"<connected>/<total>\", "
+            "\"conclusion\": \"pass\"}" % (t, t)
+            for t in failing_terms
+        ) or (
+            "{\"key\": \"<term>_connected\", \"check\": \"<term> "
+            "connected coverage\", \"value\": \"<connected>/<total>\", "
+            "\"conclusion\": \"pass\"}"
+        )
         guidance.append(
-            "- Branch/terminal coverage: record numeric connected counts "
-            "(or a/b coverage ratios) in the ledger for every terminal type "
-            "required by the plan, ensuring all terminals are connected."
+            "- Branch/terminal coverage: for EACH terminal type named "
+            "in the errors above, add a register row to "
+            "engineering_ledger.json carrying the measured connected "
+            "count as an a/b ratio with a=b (full coverage), exactly "
+            "in this shape: " + examples + " -- keep the term spelling "
+            "exactly as named in the error (hyphens included), use the "
+            "real counted numbers from your design (one record per "
+            "terminal type, counting every individual connection), "
+            "and correct or remove any older ledger record for the "
+            "same term that reports a lower or zero count (the gate "
+            "takes the worst record, so a stale shortfall row keeps "
+            "failing even after you add a good one)."
         )
     if codes & {"DG_COLLISION_CHECK_MISSING", "DG_COLLISION_NONZERO", "DG_CLEARANCE_NEGATIVE"}:
         guidance.append(
             "- Collision/clearance self-check: run geometric interference and "
             "clearance checks, resolve all collisions until collision count = 0 "
-            "and minimum clearance >= 0, and record the numeric results in the ledger."
+            "and minimum clearance >= 0, and record the numeric results in "
+            "engineering_ledger.json as explicit rows, e.g. "
+            "{\"key\": \"collision_count\", \"value\": 0, \"conclusion\": "
+            "\"pass\"} and {\"key\": \"minimum_clearance\", \"value\": "
+            "<measured>, \"conclusion\": \"pass\"}; correct or remove any "
+            "older ledger record reporting a non-zero collision count or "
+            "negative clearance."
         )
     if codes & {"DG_REGISTER_ROWS_SHORT"}:
         guidance.append(
@@ -2754,13 +2912,48 @@ def repair_prompt(issues: list[dict[str, str]], plan: Any = None,
         guidance.append(
             "- Rubric sections (STRICT): DO NOT modify `_harness/spec.json` or any "
             "harness source code, and do not read harness internals to guess section "
-            "names. Write each exact missing heading below verbatim into the target "
-            "deliverable document with substantive body content, then read the "
-            "deliverable file back from disk to verify every heading is present:"
+            "names. Fix the EXACT file path named in each error below (not a copy "
+            "under output/, filesystem/, or inside submission.zip -- if the fixed "
+            "file is also packaged into submission.zip, rebuild the zip from the "
+            "fixed file afterwards). How a missing section must land depends on "
+            "the file format:"
         )
         for loc, secs in missing_by_loc.items():
+            ext = os.path.splitext(loc)[1].lower()
             for sec in secs:
-                guidance.append(f"  * [{loc}] verbatim heading: {sec!r}")
+                if ext == ".xlsx":
+                    guidance.append(
+                        f"  * [{loc}] create or rename a worksheet tab to "
+                        f"exactly {sec!r} AND write {sec!r} as the title text "
+                        f"in cell A1 of that sheet, with the substantive "
+                        f"calculation/register rows for that section below it "
+                        f"(keep every existing sheet and its data; a sheet "
+                        f"name alone, or the words only in another file, does "
+                        f"not count). Read the workbook back and verify the "
+                        f"sheet names list contains {sec!r}."
+                    )
+                elif ext == ".dxf":
+                    guidance.append(
+                        f"  * [{loc}] add a TEXT or MTEXT entity whose "
+                        f"wording is exactly {sec!r} on the drawing (a layer "
+                        f"named {sec!r} alone does not count), keeping the "
+                        f"existing geometry. Read the DXF back and verify "
+                        f"the text entity is present."
+                    )
+                elif ext in (".csv", ".tsv"):
+                    guidance.append(
+                        f"  * [{loc}] write {sec!r} verbatim as a title row "
+                        f"in the file, followed by its substantive data rows."
+                    )
+                else:
+                    guidance.append(
+                        f"  * [{loc}] verbatim heading: {sec!r} with "
+                        f"substantive body content under it."
+                    )
+        guidance.append(
+            "  Then read the deliverable file back from disk and verify "
+            "every section above is present before replying."
+        )
     if codes & {"DG_DELIVERABLE_CONTENT_TOO_SHORT", "DG_RUBRIC_SECTION_EMPTY"}:
         guidance.append(
             "- Deliverable content volume: expand the hollow/short deliverable and "

@@ -144,6 +144,54 @@ def delivery_gate_should_continue(prev_errors, new_errors, rounds_done,
     return new_errors < prev_errors
 
 
+def harness_write_guard(path, base_guard=None):
+    """Refuse worker writes under ``_harness/`` (2026-12-25).
+
+    1224 repair rounds edited ``_harness/spec.json`` guessing section
+    names; the gate never reads it, so those rounds could not
+    converge. The harness itself writes ``_harness/`` through the
+    session directly (not worker tools), so blocking worker
+    ``write_file`` there is safe. Bash cannot be guarded this way --
+    the repair prompt states the same rule for every code.
+    """
+    norm = str(path or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm == "_harness" or norm.startswith("_harness/") \
+            or "/_harness/" in norm:
+        return (
+            "error: writes under _harness/ are refused -- the delivery "
+            "gate re-checks the deliverable files and "
+            "engineering_ledger.json, never _harness/spec.json. Fix "
+            "the deliverable/ledger directly instead."
+        )
+    if base_guard is not None:
+        return base_guard(path)
+    return None
+
+
+async def _log_gate_issues(session, issues, label="delivery gate"):
+    """Log every gate error item, not just the count (2026-12-25).
+
+    1224 logs showed only ``delivery gate: 12 error(s)`` -- neither
+    the repair worker's operator nor the batch ledger could see WHICH
+    errors remained. One log line per error (chunked under the
+    notebook session's 500-char log truncation).
+    """
+    errors = [i for i in issues or [] if i.get("severity") == "error"]
+    for idx, item in enumerate(errors, start=1):
+        loc = item.get("location") or ""
+        where = f" ({loc})" if loc else ""
+        text = (
+            f"{label} error {idx}/{len(errors)}: "
+            f"[{item.get('code', 'DG_UNKNOWN')}]{where} "
+            f"{item.get('message', '')}"
+        )
+        while text:
+            await session.log(text[:420])
+            text = text[420:]
+
+
 class _RawSessionAdapter:
     """Compatibility shim between raw session mocks and GuardedSessionWrapper.
 
@@ -2059,11 +2107,12 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
         "spreadsheets, email, CAD). Use them for application work and "
         "read their results before writing anything."
     )
-  guard = (
+  _base_guard = (
       (lambda path: inspector.guard_write(path, plan_paths))
       if inspector is not None
       else None
   )
+  guard = lambda path: harness_write_guard(path, _base_guard)  # noqa: E731
   worker_tools = TOOLS + mcp_defs
   if task_plan is not None and task_plan.deliverables:
     # P4 fix 2: anchor deliverable paths exactly (T27 wrote to
@@ -2247,6 +2296,7 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
         f"delivery gate: {len(gate_errors)} error(s), "
         f"{len(gate_issues) - len(gate_errors)} warning(s)"
     )
+    await _log_gate_issues(session, gate_issues)
     for gate_round in range(MAX_DELIVERY_GATE_ROUNDS):
       if not gate_errors or not time_for(until(CHECK_SHARE / 2)):
         break
@@ -2302,6 +2352,9 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
           f"{len(gate_errors)} error(s), "
           f"{len(gate_issues) - len(gate_errors)} warning(s)"
       )
+      await _log_gate_issues(
+          session, gate_issues,
+          label=f"delivery gate after repair round {gate_round + 1}")
       if not delivery_gate_should_continue(
           prev_gate_error_count, len(gate_errors), gate_rounds_done
       ):
@@ -2351,6 +2404,15 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
     if gate_block_lines:
       gate_text = "\n".join(gate_block_lines)
       summary = f"{summary}\n\n{gate_text}" if summary else gate_text
+  else:
+    # 2026-12-25: every task log must carry a delivery-gate line.
+    # T15 (1224) had none because the plan was unstructured, which
+    # read as "gate cleared" in the batch ledger. Skipped is logged
+    # as skipped -- never as a pass.
+    await session.log(
+        "delivery gate: skipped (plan unstructured, no structured "
+        "deliverables to check); gate NOT passed"
+    )
   fsm.transition(RunState.VERIFY, reason="work_done")
   await session.log("fsm: EXECUTE -> VERIFY")
   # P4 fix 2: deterministic deliverable check (real filesystem) before
@@ -2476,6 +2538,13 @@ async def _solve_body(session, total, until, time_for, budget, fsm):
       raise
     except Exception as exc:  # noqa: BLE001 - keep the worker summary
       await session.log(f"final check failed: {exc}")
+  else:
+    # 2026-12-25: every task log must carry a final-check line
+    # (T15 1224 had none). Skipped is logged as skipped, not a pass.
+    await session.log(
+        "final check: skipped (plan unstructured, no structured "
+        "deliverables to check); 0/0 deliverables passed, NOT a pass"
+    )
   if final_gaps:
     final = (
         (final or "")
